@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -40,6 +41,8 @@
 #include "xenia/vfs/iso_metadata.h"
 #include "xenia/vfs/xex_metadata.h"
 #include "xenia/xbox.h"
+#define SDL_MAIN_HANDLED
+#include "SDL2/include/SDL.h"
 
 DECLARE_path(log_file);
 
@@ -182,6 +185,11 @@ static void xe_request_portrait_orientation(UIViewController* view_controller) {
                          UIInterfaceOrientationPortrait);
 }
 
+static Sint16 xe_sdl_axis_from_unit(CGFloat value) {
+  double clamped = std::max(-1.0, std::min(1.0, static_cast<double>(value)));
+  return static_cast<Sint16>(std::lround(clamped * 32767.0));
+}
+
 // ---------------------------------------------------------------------------
 // XeniaMetalView - a UIView backed by a CAMetalLayer.
 // ---------------------------------------------------------------------------
@@ -192,6 +200,171 @@ static void xe_request_portrait_orientation(UIViewController* view_controller) {
 
 + (Class)layerClass {
   return [CAMetalLayer class];
+}
+
+@end
+
+@interface XeniaPassthroughControlsView : UIView
+@end
+
+@implementation XeniaPassthroughControlsView
+
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent*)event {
+  for (UIView* subview in self.subviews) {
+    if (subview.hidden || subview.alpha <= 0.01 || !subview.userInteractionEnabled) {
+      continue;
+    }
+    CGPoint local_point = [subview convertPoint:point fromView:self];
+    if ([subview pointInside:local_point withEvent:event]) {
+      return YES;
+    }
+  }
+  return NO;
+}
+
+@end
+
+@interface XeniaTouchButton : UIButton
+@property(nonatomic, assign) SDL_GameControllerButton sdlButton;
+@property(nonatomic, assign) SDL_GameControllerAxis sdlAxis;
+@property(nonatomic, assign) Sint16 axisPressedValue;
+@end
+
+@implementation XeniaTouchButton
+@end
+
+typedef void (^XeniaTouchStickValueChanged)(float normalized_x, float normalized_y, BOOL active);
+
+@interface XeniaTouchStickView : UIView
+@property(nonatomic, copy) XeniaTouchStickValueChanged valueChanged;
+@property(nonatomic, assign) BOOL alwaysShowBackground;
+- (void)resetToNeutral;
+@end
+
+@implementation XeniaTouchStickView {
+  UIView* boundaryView_;
+  UIView* backgroundView_;
+  UIView* shadowView_;
+  UIView* knobView_;
+  CGPoint normalizedPosition_;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+  self = [super initWithFrame:frame];
+  if (!self) {
+    return nil;
+  }
+  self.clipsToBounds = NO;
+
+  boundaryView_ = [[UIView alloc] initWithFrame:CGRectZero];
+  boundaryView_.backgroundColor = [UIColor clearColor];
+  boundaryView_.userInteractionEnabled = NO;
+  [self addSubview:boundaryView_];
+
+  backgroundView_ = [[UIView alloc] initWithFrame:CGRectZero];
+  backgroundView_.backgroundColor = [UIColor colorWithWhite:0.38 alpha:0.36];
+  backgroundView_.userInteractionEnabled = NO;
+  backgroundView_.alpha = 0.0;
+  [self addSubview:backgroundView_];
+
+  shadowView_ = [[UIView alloc] initWithFrame:CGRectZero];
+  shadowView_.backgroundColor = [UIColor colorWithWhite:0.50 alpha:0.33];
+  shadowView_.userInteractionEnabled = NO;
+  [self addSubview:shadowView_];
+
+  knobView_ = [[UIView alloc] initWithFrame:CGRectZero];
+  knobView_.backgroundColor = [UIColor colorWithWhite:0.96 alpha:0.58];
+  knobView_.userInteractionEnabled = NO;
+  [self addSubview:knobView_];
+
+  UIPanGestureRecognizer* pan =
+      [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
+  pan.maximumNumberOfTouches = 1;
+  pan.cancelsTouchesInView = NO;
+  [self addGestureRecognizer:pan];
+  return self;
+}
+
+- (CGFloat)maxTravelRadius {
+  CGFloat minimum_size = MIN(self.bounds.size.width, self.bounds.size.height);
+  CGFloat knob_size = knobView_.bounds.size.width;
+  CGFloat radius = (minimum_size * 0.5) - (knob_size * 0.5);
+  return MAX(12.0, radius);
+}
+
+- (void)layoutSubviews {
+  [super layoutSubviews];
+  CGRect bounds = self.bounds;
+  CGFloat minimum_size = MIN(bounds.size.width, bounds.size.height);
+
+  boundaryView_.frame = bounds;
+  boundaryView_.layer.cornerRadius = minimum_size * 0.5;
+
+  backgroundView_.frame = bounds;
+  backgroundView_.layer.cornerRadius = minimum_size * 0.5;
+
+  CGFloat knob_size = minimum_size * 0.36;
+  CGFloat shadow_size = knob_size * 1.24;
+
+  knobView_.bounds = CGRectMake(0, 0, knob_size, knob_size);
+  knobView_.layer.cornerRadius = knob_size * 0.5;
+
+  shadowView_.bounds = CGRectMake(0, 0, shadow_size, shadow_size);
+  shadowView_.layer.cornerRadius = shadow_size * 0.5;
+
+  [self updateVisualPosition];
+  backgroundView_.alpha = self.alwaysShowBackground ? 1.0 : 0.0;
+}
+
+- (void)updateVisualPosition {
+  CGPoint center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+  CGFloat travel = [self maxTravelRadius];
+  CGPoint offset =
+      CGPointMake(normalizedPosition_.x * travel, normalizedPosition_.y * travel);
+  CGPoint knob_center = CGPointMake(center.x + offset.x, center.y + offset.y);
+  shadowView_.center = knob_center;
+  knobView_.center = knob_center;
+}
+
+- (void)setNormalizedX:(float)x y:(float)y active:(BOOL)active {
+  normalizedPosition_.x = MAX(-1.0f, MIN(1.0f, x));
+  normalizedPosition_.y = MAX(-1.0f, MIN(1.0f, y));
+  [self updateVisualPosition];
+  if (!self.alwaysShowBackground) {
+    [UIView animateWithDuration:0.14
+                     animations:^{
+                       backgroundView_.alpha = active ? 1.0 : 0.0;
+                     }];
+  }
+  if (self.valueChanged) {
+    self.valueChanged(normalizedPosition_.x, normalizedPosition_.y, active);
+  }
+}
+
+- (void)resetToNeutral {
+  [self setNormalizedX:0.0f y:0.0f active:NO];
+}
+
+- (void)handlePan:(UIPanGestureRecognizer*)recognizer {
+  CGPoint center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+  CGPoint location = [recognizer locationInView:self];
+  CGFloat dx = location.x - center.x;
+  CGFloat dy = location.y - center.y;
+  CGFloat travel = [self maxTravelRadius];
+
+  if (recognizer.state == UIGestureRecognizerStateBegan ||
+      recognizer.state == UIGestureRecognizerStateChanged) {
+    CGFloat distance = hypot(dx, dy);
+    if (distance > travel && distance > 0.001) {
+      dx = (dx / distance) * travel;
+      dy = (dy / distance) * travel;
+    }
+    float normalized_x = static_cast<float>(dx / travel);
+    float normalized_y = static_cast<float>(dy / travel);
+    [self setNormalizedX:normalized_x y:normalized_y active:YES];
+  } else {
+    [self resetToNeutral];
+  }
 }
 
 @end
@@ -1329,9 +1502,17 @@ typedef void (^IOSChoiceSelectionHandler)(int64_t value);
 @property(nonatomic, strong) UICollectionView* importedGamesCollectionView;
 @property(nonatomic, strong) UILabel* importedGamesEmptyLabel;
 @property(nonatomic, strong) UIView* inGameMenuOverlay;
+@property(nonatomic, strong) UIButton* touchControlsToggleButton;
+@property(nonatomic, strong) XeniaPassthroughControlsView* touchControlsOverlay;
+@property(nonatomic, strong) XeniaTouchStickView* leftTouchStick;
+@property(nonatomic, strong) XeniaTouchStickView* rightTouchStick;
+@property(nonatomic, strong) UIImpactFeedbackGenerator* touchFeedbackGenerator;
 @property(nonatomic, assign) BOOL gameRunning;
 @property(nonatomic, assign) BOOL gameStopInProgress;
+@property(nonatomic, assign) BOOL touchControlsEnabled;
 @property(nonatomic, assign) xe::ui::IOSWindowedAppContext* appContext;
+@property(nonatomic, assign) SDL_Joystick* touchVirtualJoystick;
+@property(nonatomic, assign) int touchVirtualJoystickDeviceIndex;
 
 // JIT status widgets.
 @property(nonatomic, strong) UIView* jitWarningCard;
@@ -1356,6 +1537,24 @@ typedef void (^IOSChoiceSelectionHandler)(int64_t value);
 - (void)inGameLiveLogTapped:(UIButton*)sender;
 - (void)exitGameTapped:(UIButton*)sender;
 - (void)hideInGameMenuOverlay;
+- (void)setupTouchControlsOverlay;
+- (void)updateTouchControlsVisibility;
+- (void)updateTouchControlsToggleButtonTitle;
+- (BOOL)ensureVirtualTouchController;
+- (void)resetTouchVirtualControllerState;
+- (XeniaTouchButton*)createTouchButtonWithTitle:(NSString*)title
+                                      fillColor:(UIColor*)fill_color
+                                      textColor:(UIColor*)text_color
+                                          width:(CGFloat)width
+                                         height:(CGFloat)height
+                                      sdlButton:(SDL_GameControllerButton)sdl_button
+                                        sdlAxis:(SDL_GameControllerAxis)sdl_axis
+                               axisPressedValue:(Sint16)axis_pressed_value;
+- (void)touchControlButtonDown:(XeniaTouchButton*)sender;
+- (void)touchControlButtonUp:(XeniaTouchButton*)sender;
+- (void)setVirtualButton:(SDL_GameControllerButton)button pressed:(BOOL)pressed;
+- (void)setVirtualAxis:(SDL_GameControllerAxis)axis value:(Sint16)value;
+- (void)toggleTouchControlsTapped:(UIButton*)sender;
 @end
 
 @implementation XeniaViewController {
@@ -1369,6 +1568,16 @@ typedef void (^IOSChoiceSelectionHandler)(int64_t value);
   self.launcherLandscapeUnlocked = NO;
   self.gameRunning = NO;
   self.gameStopInProgress = NO;
+  self.touchControlsEnabled = YES;
+  self.touchVirtualJoystick = nullptr;
+  self.touchVirtualJoystickDeviceIndex = -1;
+  if (@available(iOS 13.0, *)) {
+    self.touchFeedbackGenerator =
+        [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleSoft];
+  } else {
+    self.touchFeedbackGenerator = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+  }
+  [self.touchFeedbackGenerator prepare];
 
   // Create the Metal-backed rendering view (full screen, behind everything).
   self.metalView = [[XeniaMetalView alloc] initWithFrame:self.view.bounds];
@@ -1376,6 +1585,9 @@ typedef void (^IOSChoiceSelectionHandler)(int64_t value);
       UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   self.metalView.contentScaleFactor = [UIScreen mainScreen].scale;
   [self.view addSubview:self.metalView];
+
+  // Touch controls sit above the game surface, but below launcher/menu overlays.
+  [self setupTouchControlsOverlay];
 
   // Create the launcher overlay UI immediately. When JIT is missing, keep
   // settings/navigation available but gate game launch with status.
@@ -1724,6 +1936,436 @@ typedef void (^IOSChoiceSelectionHandler)(int64_t value);
   ]];
 }
 
+- (XeniaTouchButton*)createTouchButtonWithTitle:(NSString*)title
+                                      fillColor:(UIColor*)fill_color
+                                      textColor:(UIColor*)text_color
+                                          width:(CGFloat)width
+                                         height:(CGFloat)height
+                                      sdlButton:(SDL_GameControllerButton)sdl_button
+                                        sdlAxis:(SDL_GameControllerAxis)sdl_axis
+                               axisPressedValue:(Sint16)axis_pressed_value {
+  XeniaTouchButton* button = [XeniaTouchButton buttonWithType:UIButtonTypeSystem];
+  button.translatesAutoresizingMaskIntoConstraints = NO;
+  button.multipleTouchEnabled = YES;
+  button.exclusiveTouch = NO;
+  button.backgroundColor = fill_color;
+  button.tintColor = text_color;
+  [button setTitle:title forState:UIControlStateNormal];
+  [button setTitleColor:text_color forState:UIControlStateNormal];
+  button.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
+  button.titleLabel.adjustsFontSizeToFitWidth = YES;
+  button.titleLabel.minimumScaleFactor = 0.65;
+  button.layer.cornerRadius = MIN(width, height) * 0.42;
+  button.layer.borderWidth = 1.0;
+  button.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.20].CGColor;
+  button.sdlButton = sdl_button;
+  button.sdlAxis = sdl_axis;
+  button.axisPressedValue = axis_pressed_value;
+  [button addTarget:self
+                action:@selector(touchControlButtonDown:)
+      forControlEvents:UIControlEventTouchDown | UIControlEventTouchDragEnter];
+  [button addTarget:self
+                action:@selector(touchControlButtonUp:)
+      forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside |
+                       UIControlEventTouchCancel | UIControlEventTouchDragExit];
+  [NSLayoutConstraint activateConstraints:@[
+    [button.widthAnchor constraintEqualToConstant:width],
+    [button.heightAnchor constraintEqualToConstant:height],
+  ]];
+  return button;
+}
+
+- (void)setupTouchControlsOverlay {
+  self.touchControlsOverlay = [[XeniaPassthroughControlsView alloc] initWithFrame:self.view.bounds];
+  self.touchControlsOverlay.translatesAutoresizingMaskIntoConstraints = NO;
+  self.touchControlsOverlay.multipleTouchEnabled = YES;
+  self.touchControlsOverlay.hidden = YES;
+  [self.view addSubview:self.touchControlsOverlay];
+
+  [NSLayoutConstraint activateConstraints:@[
+    [self.touchControlsOverlay.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+    [self.touchControlsOverlay.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    [self.touchControlsOverlay.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+    [self.touchControlsOverlay.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+  ]];
+
+  UILayoutGuide* safe_guide = self.touchControlsOverlay.safeAreaLayoutGuide;
+  const CGFloat scale = UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad ? 1.20 : 1.0;
+  const CGFloat face_button_size = 52.0 * scale;
+  const CGFloat dpad_button_size = 42.0 * scale;
+  const CGFloat shoulder_width = 74.0 * scale;
+  const CGFloat shoulder_height = 34.0 * scale;
+  const CGFloat center_width = 78.0 * scale;
+  const CGFloat center_height = 34.0 * scale;
+  const CGFloat cluster_size = 150.0 * scale;
+  const CGFloat stick_size = 132.0 * scale;
+
+  XeniaTouchButton* left_trigger = [self createTouchButtonWithTitle:@"LT"
+                                                           fillColor:[UIColor colorWithWhite:0.28 alpha:0.46]
+                                                           textColor:[UIColor whiteColor]
+                                                               width:shoulder_width
+                                                              height:shoulder_height
+                                                           sdlButton:SDL_CONTROLLER_BUTTON_INVALID
+                                                             sdlAxis:SDL_CONTROLLER_AXIS_TRIGGERLEFT
+                                                    axisPressedValue:32767];
+  XeniaTouchButton* left_shoulder = [self createTouchButtonWithTitle:@"LB"
+                                                            fillColor:[UIColor colorWithWhite:0.28 alpha:0.46]
+                                                            textColor:[UIColor whiteColor]
+                                                                width:shoulder_width
+                                                               height:shoulder_height
+                                                            sdlButton:SDL_CONTROLLER_BUTTON_LEFTSHOULDER
+                                                              sdlAxis:SDL_CONTROLLER_AXIS_INVALID
+                                                     axisPressedValue:0];
+  UIStackView* left_shoulder_row =
+      [[UIStackView alloc] initWithArrangedSubviews:@[ left_trigger, left_shoulder ]];
+  left_shoulder_row.translatesAutoresizingMaskIntoConstraints = NO;
+  left_shoulder_row.axis = UILayoutConstraintAxisHorizontal;
+  left_shoulder_row.spacing = 10.0;
+  left_shoulder_row.alignment = UIStackViewAlignmentFill;
+  [self.touchControlsOverlay addSubview:left_shoulder_row];
+
+  XeniaTouchButton* right_shoulder = [self createTouchButtonWithTitle:@"RB"
+                                                             fillColor:[UIColor colorWithWhite:0.28 alpha:0.46]
+                                                             textColor:[UIColor whiteColor]
+                                                                 width:shoulder_width
+                                                                height:shoulder_height
+                                                             sdlButton:SDL_CONTROLLER_BUTTON_RIGHTSHOULDER
+                                                               sdlAxis:SDL_CONTROLLER_AXIS_INVALID
+                                                      axisPressedValue:0];
+  XeniaTouchButton* right_trigger = [self createTouchButtonWithTitle:@"RT"
+                                                            fillColor:[UIColor colorWithWhite:0.28 alpha:0.46]
+                                                            textColor:[UIColor whiteColor]
+                                                                width:shoulder_width
+                                                               height:shoulder_height
+                                                            sdlButton:SDL_CONTROLLER_BUTTON_INVALID
+                                                              sdlAxis:SDL_CONTROLLER_AXIS_TRIGGERRIGHT
+                                                     axisPressedValue:32767];
+  UIStackView* right_shoulder_row =
+      [[UIStackView alloc] initWithArrangedSubviews:@[ right_shoulder, right_trigger ]];
+  right_shoulder_row.translatesAutoresizingMaskIntoConstraints = NO;
+  right_shoulder_row.axis = UILayoutConstraintAxisHorizontal;
+  right_shoulder_row.spacing = 10.0;
+  right_shoulder_row.alignment = UIStackViewAlignmentFill;
+  [self.touchControlsOverlay addSubview:right_shoulder_row];
+
+  UIView* dpad_cluster = [[UIView alloc] init];
+  dpad_cluster.translatesAutoresizingMaskIntoConstraints = NO;
+  [self.touchControlsOverlay addSubview:dpad_cluster];
+  XeniaTouchButton* dpad_up = [self createTouchButtonWithTitle:@"U"
+                                                      fillColor:[UIColor colorWithWhite:0.30 alpha:0.42]
+                                                      textColor:[UIColor whiteColor]
+                                                          width:dpad_button_size
+                                                         height:dpad_button_size
+                                                      sdlButton:SDL_CONTROLLER_BUTTON_DPAD_UP
+                                                        sdlAxis:SDL_CONTROLLER_AXIS_INVALID
+                                               axisPressedValue:0];
+  XeniaTouchButton* dpad_down = [self createTouchButtonWithTitle:@"D"
+                                                        fillColor:[UIColor colorWithWhite:0.30 alpha:0.42]
+                                                        textColor:[UIColor whiteColor]
+                                                            width:dpad_button_size
+                                                           height:dpad_button_size
+                                                        sdlButton:SDL_CONTROLLER_BUTTON_DPAD_DOWN
+                                                          sdlAxis:SDL_CONTROLLER_AXIS_INVALID
+                                                 axisPressedValue:0];
+  XeniaTouchButton* dpad_left = [self createTouchButtonWithTitle:@"L"
+                                                        fillColor:[UIColor colorWithWhite:0.30 alpha:0.42]
+                                                        textColor:[UIColor whiteColor]
+                                                            width:dpad_button_size
+                                                           height:dpad_button_size
+                                                        sdlButton:SDL_CONTROLLER_BUTTON_DPAD_LEFT
+                                                          sdlAxis:SDL_CONTROLLER_AXIS_INVALID
+                                                 axisPressedValue:0];
+  XeniaTouchButton* dpad_right = [self createTouchButtonWithTitle:@"R"
+                                                         fillColor:[UIColor colorWithWhite:0.30 alpha:0.42]
+                                                         textColor:[UIColor whiteColor]
+                                                             width:dpad_button_size
+                                                            height:dpad_button_size
+                                                         sdlButton:SDL_CONTROLLER_BUTTON_DPAD_RIGHT
+                                                           sdlAxis:SDL_CONTROLLER_AXIS_INVALID
+                                                  axisPressedValue:0];
+  [dpad_cluster addSubview:dpad_up];
+  [dpad_cluster addSubview:dpad_down];
+  [dpad_cluster addSubview:dpad_left];
+  [dpad_cluster addSubview:dpad_right];
+  [NSLayoutConstraint activateConstraints:@[
+    [dpad_cluster.widthAnchor constraintEqualToConstant:cluster_size],
+    [dpad_cluster.heightAnchor constraintEqualToConstant:cluster_size],
+    [dpad_up.centerXAnchor constraintEqualToAnchor:dpad_cluster.centerXAnchor],
+    [dpad_up.topAnchor constraintEqualToAnchor:dpad_cluster.topAnchor],
+    [dpad_left.leadingAnchor constraintEqualToAnchor:dpad_cluster.leadingAnchor],
+    [dpad_left.centerYAnchor constraintEqualToAnchor:dpad_cluster.centerYAnchor],
+    [dpad_right.trailingAnchor constraintEqualToAnchor:dpad_cluster.trailingAnchor],
+    [dpad_right.centerYAnchor constraintEqualToAnchor:dpad_cluster.centerYAnchor],
+    [dpad_down.centerXAnchor constraintEqualToAnchor:dpad_cluster.centerXAnchor],
+    [dpad_down.bottomAnchor constraintEqualToAnchor:dpad_cluster.bottomAnchor],
+  ]];
+
+  UIView* abxy_cluster = [[UIView alloc] init];
+  abxy_cluster.translatesAutoresizingMaskIntoConstraints = NO;
+  [self.touchControlsOverlay addSubview:abxy_cluster];
+  XeniaTouchButton* button_y = [self createTouchButtonWithTitle:@"Y"
+                                                       fillColor:[UIColor colorWithRed:0.82 green:0.71 blue:0.12 alpha:0.56]
+                                                       textColor:[UIColor whiteColor]
+                                                           width:face_button_size
+                                                          height:face_button_size
+                                                       sdlButton:SDL_CONTROLLER_BUTTON_Y
+                                                         sdlAxis:SDL_CONTROLLER_AXIS_INVALID
+                                                axisPressedValue:0];
+  XeniaTouchButton* button_x = [self createTouchButtonWithTitle:@"X"
+                                                       fillColor:[UIColor colorWithRed:0.16 green:0.50 blue:0.85 alpha:0.58]
+                                                       textColor:[UIColor whiteColor]
+                                                           width:face_button_size
+                                                          height:face_button_size
+                                                       sdlButton:SDL_CONTROLLER_BUTTON_X
+                                                         sdlAxis:SDL_CONTROLLER_AXIS_INVALID
+                                                axisPressedValue:0];
+  XeniaTouchButton* button_b = [self createTouchButtonWithTitle:@"B"
+                                                       fillColor:[UIColor colorWithRed:0.80 green:0.24 blue:0.23 alpha:0.58]
+                                                       textColor:[UIColor whiteColor]
+                                                           width:face_button_size
+                                                          height:face_button_size
+                                                       sdlButton:SDL_CONTROLLER_BUTTON_B
+                                                         sdlAxis:SDL_CONTROLLER_AXIS_INVALID
+                                                axisPressedValue:0];
+  XeniaTouchButton* button_a = [self createTouchButtonWithTitle:@"A"
+                                                       fillColor:[UIColor colorWithRed:0.20 green:0.69 blue:0.34 alpha:0.58]
+                                                       textColor:[UIColor whiteColor]
+                                                           width:face_button_size
+                                                          height:face_button_size
+                                                       sdlButton:SDL_CONTROLLER_BUTTON_A
+                                                         sdlAxis:SDL_CONTROLLER_AXIS_INVALID
+                                                axisPressedValue:0];
+  [abxy_cluster addSubview:button_y];
+  [abxy_cluster addSubview:button_x];
+  [abxy_cluster addSubview:button_b];
+  [abxy_cluster addSubview:button_a];
+  [NSLayoutConstraint activateConstraints:@[
+    [abxy_cluster.widthAnchor constraintEqualToConstant:cluster_size],
+    [abxy_cluster.heightAnchor constraintEqualToConstant:cluster_size],
+    [button_y.centerXAnchor constraintEqualToAnchor:abxy_cluster.centerXAnchor],
+    [button_y.topAnchor constraintEqualToAnchor:abxy_cluster.topAnchor],
+    [button_x.leadingAnchor constraintEqualToAnchor:abxy_cluster.leadingAnchor],
+    [button_x.centerYAnchor constraintEqualToAnchor:abxy_cluster.centerYAnchor],
+    [button_b.trailingAnchor constraintEqualToAnchor:abxy_cluster.trailingAnchor],
+    [button_b.centerYAnchor constraintEqualToAnchor:abxy_cluster.centerYAnchor],
+    [button_a.centerXAnchor constraintEqualToAnchor:abxy_cluster.centerXAnchor],
+    [button_a.bottomAnchor constraintEqualToAnchor:abxy_cluster.bottomAnchor],
+  ]];
+
+  self.leftTouchStick = [[XeniaTouchStickView alloc] initWithFrame:CGRectZero];
+  self.leftTouchStick.translatesAutoresizingMaskIntoConstraints = NO;
+  self.leftTouchStick.alwaysShowBackground = NO;
+  self.leftTouchStick.multipleTouchEnabled = YES;
+  [self.touchControlsOverlay addSubview:self.leftTouchStick];
+
+  self.rightTouchStick = [[XeniaTouchStickView alloc] initWithFrame:CGRectZero];
+  self.rightTouchStick.translatesAutoresizingMaskIntoConstraints = NO;
+  self.rightTouchStick.alwaysShowBackground = NO;
+  self.rightTouchStick.multipleTouchEnabled = YES;
+  [self.touchControlsOverlay addSubview:self.rightTouchStick];
+
+  __unsafe_unretained XeniaViewController* unsafe_self = self;
+  self.leftTouchStick.valueChanged = ^(float normalized_x, float normalized_y, BOOL active) {
+    [unsafe_self setVirtualAxis:SDL_CONTROLLER_AXIS_LEFTX value:xe_sdl_axis_from_unit(normalized_x)];
+    [unsafe_self setVirtualAxis:SDL_CONTROLLER_AXIS_LEFTY value:xe_sdl_axis_from_unit(normalized_y)];
+  };
+  self.rightTouchStick.valueChanged = ^(float normalized_x, float normalized_y, BOOL active) {
+    [unsafe_self setVirtualAxis:SDL_CONTROLLER_AXIS_RIGHTX value:xe_sdl_axis_from_unit(normalized_x)];
+    [unsafe_self setVirtualAxis:SDL_CONTROLLER_AXIS_RIGHTY value:xe_sdl_axis_from_unit(normalized_y)];
+  };
+
+  XeniaTouchButton* back_button = [self createTouchButtonWithTitle:@"Back"
+                                                          fillColor:[UIColor colorWithWhite:0.30 alpha:0.44]
+                                                          textColor:[UIColor whiteColor]
+                                                              width:center_width
+                                                             height:center_height
+                                                          sdlButton:SDL_CONTROLLER_BUTTON_BACK
+                                                            sdlAxis:SDL_CONTROLLER_AXIS_INVALID
+                                                   axisPressedValue:0];
+  XeniaTouchButton* start_button = [self createTouchButtonWithTitle:@"Start"
+                                                           fillColor:[UIColor colorWithWhite:0.30 alpha:0.44]
+                                                           textColor:[UIColor whiteColor]
+                                                               width:center_width
+                                                              height:center_height
+                                                           sdlButton:SDL_CONTROLLER_BUTTON_START
+                                                             sdlAxis:SDL_CONTROLLER_AXIS_INVALID
+                                                    axisPressedValue:0];
+  UIStackView* center_buttons =
+      [[UIStackView alloc] initWithArrangedSubviews:@[ back_button, start_button ]];
+  center_buttons.translatesAutoresizingMaskIntoConstraints = NO;
+  center_buttons.axis = UILayoutConstraintAxisHorizontal;
+  center_buttons.spacing = 14.0;
+  [self.touchControlsOverlay addSubview:center_buttons];
+
+  [NSLayoutConstraint activateConstraints:@[
+    [left_shoulder_row.leadingAnchor constraintEqualToAnchor:safe_guide.leadingAnchor constant:16],
+    [left_shoulder_row.topAnchor constraintEqualToAnchor:safe_guide.topAnchor constant:10],
+    [right_shoulder_row.trailingAnchor constraintEqualToAnchor:safe_guide.trailingAnchor constant:-16],
+    [right_shoulder_row.topAnchor constraintEqualToAnchor:safe_guide.topAnchor constant:10],
+
+    [self.leftTouchStick.leadingAnchor constraintEqualToAnchor:safe_guide.leadingAnchor constant:18],
+    [self.leftTouchStick.bottomAnchor constraintEqualToAnchor:safe_guide.bottomAnchor constant:-16],
+    [self.leftTouchStick.widthAnchor constraintEqualToConstant:stick_size],
+    [self.leftTouchStick.heightAnchor constraintEqualToAnchor:self.leftTouchStick.widthAnchor],
+
+    [self.rightTouchStick.trailingAnchor constraintEqualToAnchor:safe_guide.trailingAnchor constant:-18],
+    [self.rightTouchStick.bottomAnchor constraintEqualToAnchor:safe_guide.bottomAnchor constant:-16],
+    [self.rightTouchStick.widthAnchor constraintEqualToConstant:stick_size],
+    [self.rightTouchStick.heightAnchor constraintEqualToAnchor:self.rightTouchStick.widthAnchor],
+
+    [dpad_cluster.centerXAnchor constraintEqualToAnchor:self.leftTouchStick.centerXAnchor],
+    [dpad_cluster.bottomAnchor constraintEqualToAnchor:self.leftTouchStick.topAnchor constant:-14],
+
+    [abxy_cluster.centerXAnchor constraintEqualToAnchor:self.rightTouchStick.centerXAnchor],
+    [abxy_cluster.bottomAnchor constraintEqualToAnchor:self.rightTouchStick.topAnchor constant:-14],
+
+    [center_buttons.centerXAnchor constraintEqualToAnchor:safe_guide.centerXAnchor],
+    [center_buttons.bottomAnchor constraintEqualToAnchor:safe_guide.bottomAnchor constant:-22],
+  ]];
+}
+
+- (void)touchControlButtonDown:(XeniaTouchButton*)sender {
+  if (![self ensureVirtualTouchController]) {
+    return;
+  }
+  sender.alpha = 0.72;
+  sender.transform = CGAffineTransformMakeScale(0.97, 0.97);
+  if (sender.sdlButton != SDL_CONTROLLER_BUTTON_INVALID) {
+    [self setVirtualButton:sender.sdlButton pressed:YES];
+  }
+  if (sender.sdlAxis != SDL_CONTROLLER_AXIS_INVALID) {
+    [self setVirtualAxis:sender.sdlAxis value:sender.axisPressedValue];
+  }
+  [self.touchFeedbackGenerator impactOccurred];
+  [self.touchFeedbackGenerator prepare];
+}
+
+- (void)touchControlButtonUp:(XeniaTouchButton*)sender {
+  sender.alpha = 1.0;
+  sender.transform = CGAffineTransformIdentity;
+  if (sender.sdlButton != SDL_CONTROLLER_BUTTON_INVALID) {
+    [self setVirtualButton:sender.sdlButton pressed:NO];
+  }
+  if (sender.sdlAxis != SDL_CONTROLLER_AXIS_INVALID) {
+    [self setVirtualAxis:sender.sdlAxis value:0];
+  }
+}
+
+- (void)setVirtualButton:(SDL_GameControllerButton)button pressed:(BOOL)pressed {
+  if (!self.touchVirtualJoystick) {
+    return;
+  }
+  SDL_JoystickSetVirtualButton(self.touchVirtualJoystick, button, pressed ? 1 : 0);
+}
+
+- (void)setVirtualAxis:(SDL_GameControllerAxis)axis value:(Sint16)value {
+  if (!self.touchVirtualJoystick) {
+    return;
+  }
+  SDL_JoystickSetVirtualAxis(self.touchVirtualJoystick, axis, value);
+}
+
+- (BOOL)ensureVirtualTouchController {
+  if (self.touchVirtualJoystick) {
+    return YES;
+  }
+  if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER)) {
+    XELOGW("iOS touch controls: SDL game controller subsystem is not initialized yet.");
+    return NO;
+  }
+
+  int device_index = SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER,
+                                               SDL_CONTROLLER_AXIS_MAX,
+                                               SDL_CONTROLLER_BUTTON_MAX, 0);
+  if (device_index < 0) {
+    XELOGE("iOS touch controls: failed to attach virtual controller: {}",
+           SDL_GetError());
+    return NO;
+  }
+
+  SDL_Joystick* joystick = SDL_JoystickOpen(device_index);
+  if (!joystick) {
+    XELOGE("iOS touch controls: failed to open virtual controller: {}",
+           SDL_GetError());
+    SDL_JoystickDetachVirtual(device_index);
+    return NO;
+  }
+
+  self.touchVirtualJoystick = joystick;
+  self.touchVirtualJoystickDeviceIndex = device_index;
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+  SDL_JoystickSetPlayerIndex(self.touchVirtualJoystick, 0);
+#endif
+  SDL_PumpEvents();
+  [self resetTouchVirtualControllerState];
+  XELOGI("iOS touch controls: virtual controller ready (device index {}).",
+         device_index);
+  return YES;
+}
+
+- (void)resetTouchVirtualControllerState {
+  [self.leftTouchStick resetToNeutral];
+  [self.rightTouchStick resetToNeutral];
+  if (!self.touchVirtualJoystick) {
+    return;
+  }
+  for (int axis = 0; axis < SDL_CONTROLLER_AXIS_MAX; ++axis) {
+    SDL_JoystickSetVirtualAxis(self.touchVirtualJoystick,
+                               static_cast<SDL_GameControllerAxis>(axis), 0);
+  }
+  for (int button = 0; button < SDL_CONTROLLER_BUTTON_MAX; ++button) {
+    SDL_JoystickSetVirtualButton(self.touchVirtualJoystick,
+                                 static_cast<SDL_GameControllerButton>(button), 0);
+  }
+}
+
+- (void)updateTouchControlsToggleButtonTitle {
+  if (!self.touchControlsToggleButton) {
+    return;
+  }
+  NSString* title = self.touchControlsEnabled ? @"Hide Touch Controls" : @"Show Touch Controls";
+  UIImage* icon = [UIImage
+      systemImageNamed:(self.touchControlsEnabled ? @"hand.tap.fill" : @"hand.tap")];
+  if (@available(iOS 15.0, *)) {
+    UIButtonConfiguration* config = self.touchControlsToggleButton.configuration;
+    if (!config) {
+      config = [UIButtonConfiguration tintedButtonConfiguration];
+    }
+    config.title = title;
+    config.image = icon;
+    self.touchControlsToggleButton.configuration = config;
+  } else {
+    [self.touchControlsToggleButton setTitle:title forState:UIControlStateNormal];
+    [self.touchControlsToggleButton setImage:icon forState:UIControlStateNormal];
+  }
+}
+
+- (void)updateTouchControlsVisibility {
+  BOOL game_visible = self.gameRunning && self.launcherOverlay.hidden;
+  BOOL menu_hidden = !self.inGameMenuOverlay || self.inGameMenuOverlay.hidden;
+  BOOL should_show =
+      self.touchControlsEnabled && game_visible && menu_hidden && !self.gameStopInProgress;
+
+  if (should_show && ![self ensureVirtualTouchController]) {
+    should_show = NO;
+  }
+
+  if (!should_show) {
+    [self resetTouchVirtualControllerState];
+  }
+
+  self.touchControlsOverlay.hidden = !should_show;
+  self.touchControlsOverlay.alpha = should_show ? 1.0 : 0.0;
+}
+
+- (void)toggleTouchControlsTapped:(UIButton* __unused)sender {
+  self.touchControlsEnabled = !self.touchControlsEnabled;
+  [self updateTouchControlsToggleButtonTitle];
+  [self updateTouchControlsVisibility];
+  self.statusLabel.text = self.touchControlsEnabled ? @"Touch controls enabled."
+                                                    : @"Touch controls hidden.";
+}
+
 - (void)setupInGameMenuOverlay {
   self.inGameMenuOverlay = [[UIView alloc] initWithFrame:self.view.bounds];
   self.inGameMenuOverlay.autoresizingMask =
@@ -1797,6 +2439,21 @@ typedef void (^IOSChoiceSelectionHandler)(int64_t value);
      forControlEvents:UIControlEventTouchUpInside];
   [panel addSubview:live_log];
 
+  UIButtonConfiguration* controls_config = [UIButtonConfiguration tintedButtonConfiguration];
+  controls_config.baseForegroundColor = [UIColor whiteColor];
+  controls_config.baseBackgroundColor = [UIColor colorWithWhite:1.0 alpha:0.16];
+  controls_config.cornerStyle = UIButtonConfigurationCornerStyleLarge;
+  controls_config.contentInsets = NSDirectionalEdgeInsetsMake(10, 16, 10, 16);
+  controls_config.imagePadding = 6;
+  self.touchControlsToggleButton =
+      [UIButton buttonWithConfiguration:controls_config primaryAction:nil];
+  self.touchControlsToggleButton.translatesAutoresizingMaskIntoConstraints = NO;
+  [self.touchControlsToggleButton addTarget:self
+                                     action:@selector(toggleTouchControlsTapped:)
+                           forControlEvents:UIControlEventTouchUpInside];
+  [panel addSubview:self.touchControlsToggleButton];
+  [self updateTouchControlsToggleButtonTitle];
+
   UIButtonConfiguration* exit_config = [UIButtonConfiguration tintedButtonConfiguration];
   exit_config.title = @"Exit To Library";
   exit_config.image = [UIImage systemImageNamed:@"rectangle.portrait.and.arrow.right"];
@@ -1839,7 +2496,13 @@ typedef void (^IOSChoiceSelectionHandler)(int64_t value);
     [live_log.leadingAnchor constraintEqualToAnchor:resume.leadingAnchor],
     [live_log.trailingAnchor constraintEqualToAnchor:resume.trailingAnchor],
 
-    [exit_button.topAnchor constraintEqualToAnchor:live_log.bottomAnchor constant:10],
+    [self.touchControlsToggleButton.topAnchor constraintEqualToAnchor:live_log.bottomAnchor
+                                                             constant:10],
+    [self.touchControlsToggleButton.leadingAnchor constraintEqualToAnchor:resume.leadingAnchor],
+    [self.touchControlsToggleButton.trailingAnchor constraintEqualToAnchor:resume.trailingAnchor],
+
+    [exit_button.topAnchor constraintEqualToAnchor:self.touchControlsToggleButton.bottomAnchor
+                                          constant:10],
     [exit_button.leadingAnchor constraintEqualToAnchor:resume.leadingAnchor],
     [exit_button.trailingAnchor constraintEqualToAnchor:resume.trailingAnchor],
     [exit_button.bottomAnchor constraintEqualToAnchor:panel.bottomAnchor constant:-14],
@@ -1858,6 +2521,7 @@ typedef void (^IOSChoiceSelectionHandler)(int64_t value);
   if (should_show) {
     self.inGameMenuOverlay.alpha = 0.0;
     self.inGameMenuOverlay.hidden = NO;
+    [self updateTouchControlsVisibility];
     [UIView animateWithDuration:0.18
                      animations:^{
                        self.inGameMenuOverlay.alpha = 1.0;
@@ -1878,6 +2542,7 @@ typedef void (^IOSChoiceSelectionHandler)(int64_t value);
       completion:^(__unused BOOL finished) {
         self.inGameMenuOverlay.hidden = YES;
         self.inGameMenuOverlay.alpha = 1.0;
+        [self updateTouchControlsVisibility];
       }];
 }
 
@@ -1922,6 +2587,7 @@ typedef void (^IOSChoiceSelectionHandler)(int64_t value);
     self.launcherOverlay.alpha = 1.0;
     xe_request_portrait_orientation(self);
     self.statusLabel.text = @"Stopping game...";
+    [self updateTouchControlsVisibility];
   } else {
     self.statusLabel.text = @"No active game to stop.";
   }
@@ -2439,7 +3105,9 @@ typedef void (^IOSChoiceSelectionHandler)(int64_t value);
   NSString* fallback_name = ToNSString(game_path.filename().string());
   NSString* game_label = display_name.length ? display_name : fallback_name;
   self.statusLabel.text = [NSString stringWithFormat:@"Loading: %@", game_label];
+  [self ensureVirtualTouchController];
   self.gameRunning = YES;
+  [self updateTouchControlsVisibility];
 
   xe_request_landscape_orientation(self);
   [UIView animateWithDuration:0.3
@@ -2448,14 +3116,17 @@ typedef void (^IOSChoiceSelectionHandler)(int64_t value);
       }
       completion:^(__unused BOOL finished) {
         self.launcherOverlay.hidden = YES;
+        [self updateTouchControlsVisibility];
       }];
 
   if (self.appContext) {
     self.appContext->LaunchGame(std::string([path_ns UTF8String]));
   } else {
     self.statusLabel.text = @"Unable to launch game (app context unavailable).";
+    self.gameRunning = NO;
     self.launcherOverlay.hidden = NO;
     self.launcherOverlay.alpha = 1.0;
+    [self updateTouchControlsVisibility];
   }
 }
 
@@ -2668,6 +3339,8 @@ typedef void (^IOSChoiceSelectionHandler)(int64_t value);
   [self refreshSignedInProfileUI];
   [self updateJITStatusIndicator];
   [self updateJITAvailabilityUI];
+  [self updateTouchControlsToggleButtonTitle];
+  [self updateTouchControlsVisibility];
   xe_request_portrait_orientation(self);
   [UIView animateWithDuration:0.3
                    animations:^{
@@ -2677,6 +3350,15 @@ typedef void (^IOSChoiceSelectionHandler)(int64_t value);
 
 - (void)dealloc {
   [self.jitPollTimer invalidate];
+  [self resetTouchVirtualControllerState];
+  if (self.touchVirtualJoystick) {
+    SDL_JoystickClose(self.touchVirtualJoystick);
+    self.touchVirtualJoystick = nullptr;
+  }
+  if (self.touchVirtualJoystickDeviceIndex >= 0) {
+    SDL_JoystickDetachVirtual(self.touchVirtualJoystickDeviceIndex);
+    self.touchVirtualJoystickDeviceIndex = -1;
+  }
 }
 
 @end
